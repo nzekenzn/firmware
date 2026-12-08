@@ -62,31 +62,29 @@ jobs:
             grep -rn -i "$PID_VAL" "$d" || echo "Not found in $d"
           done
 
-          # If PID is missing in usb_device_id tables, add USB_DEVICE entry right after 0x8179 (RTL8188FU standard PID)
           for d in $SRC_DIRS; do
             while IFS= read -r file; do
               if grep -q "0x8179" "$file" && ! grep -qi "$PID_VAL" "$file"; then
                 echo "Patching $file with USB_DEVICE(0x${VID_VAL}, 0x${PID_VAL})"
                 python3 - "$file" "$VID_VAL" "$PID_VAL" <<'PY'
-import sys, re
-path, vid, pid = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
-with open(path, "r", encoding="utf-8", errors="ignore") as f:
-    content = f.read()
-lines = content.splitlines(keepends=True)
-out = []
-for line in lines:
-    out.append(line)
-    if "0x8179" in line and "USB_DEVICE" in line:
-        indent = re.match(r"^\s*", line).group(0)
-        out.append(f"{indent}{{USB_DEVICE(0x{vid}, 0x{pid})}}, /* custom patch */\n")
-with open(path, "w", encoding="utf-8") as f:
-    f.writelines(out)
-PY
+          import sys, re
+          path, vid, pid = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
+          with open(path, "r", encoding="utf-8", errors="ignore") as f:
+              content = f.read()
+          lines = content.splitlines(keepends=True)
+          out = []
+          for line in lines:
+              out.append(line)
+              if "0x8179" in line and "USB_DEVICE" in line:
+                  indent = re.match(r"^\s*", line).group(0)
+                  out.append(f"{indent}{{USB_DEVICE(0x{vid}, 0x{pid})}}, /* custom patch */\n")
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(out)
+          PY
               fi
             done < <(find "$d" -type f \( -name "*.c" -o -name "*.h" \))
           done
 
-          # Rebuild package if buildroot dir is found
           if [ -f "$BR_DIR/.config" ]; then
             PKG_NAME=$(grep -oE 'BR2_PACKAGE_RTL8188FU[^=]*=y' "$BR_DIR/.config" | head -n 1 | sed 's/=y//; s/^BR2_PACKAGE_//; tr A-Z a-z; tr _ -' || true)
             echo "Detected package name: ${PKG_NAME:-none}"
