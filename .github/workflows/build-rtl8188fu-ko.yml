@@ -25,17 +25,16 @@ jobs:
 
       - name: Prepare OpenIPC Buildroot config
         run: |
-          make deps || true
-          make BR2_EXTERNAL=br-ext-chip-hisilicon hi3516ev200_ultimate_defconfig
-          grep -nE "RTL8188FU|MT7601U" .config || true
+          make BOARD=hi3516ev200_ultimate
+          grep -nE "RTL8188FU|MT7601U" .config buildroot/.config 2>/dev/null || true
 
       - name: Build kernel and toolchain first
         run: |
-          make -j"$(nproc)" linux
+          make BOARD=hi3516ev200_ultimate -j"$(nproc)" linux
 
       - name: Search and patch VID/PID 018c in rtl8188fu sources if needed
         run: |
-          SRC_DIRS=$(find output/build -maxdepth 3 -iname "*rtl8188fu*" -type d)
+          SRC_DIRS=$(find output/build buildroot/output/build -maxdepth 3 -iname "*rtl8188fu*" -type d 2>/dev/null || true)
           echo "Found driver dirs: $SRC_DIRS"
           for d in $SRC_DIRS; do
             grep -rn "018c" "$d" || true
@@ -43,13 +42,13 @@ jobs:
 
       - name: Build rtl8188fu package
         run: |
-          make -j"$(nproc)" rtl8188fu-openipc || make -j"$(nproc)" rtl8188fu || true
-          find output/target/lib/modules -name "*.ko" -print
+          make BOARD=hi3516ev200_ultimate -j"$(nproc)" rtl8188fu-openipc || make BOARD=hi3516ev200_ultimate -j"$(nproc)" rtl8188fu || true
+          find output/target/lib/modules buildroot/output/target/lib/modules -name "*.ko" -print 2>/dev/null || true
 
       - name: Collect .ko artifacts
         run: |
           mkdir -p artifacts_ko
-          find output/target/lib/modules output/build -name "*.ko" -exec cp -v {} artifacts_ko/ \; || true
+          find output/target/lib/modules output/build buildroot/output/target/lib/modules buildroot/output/build -name "*.ko" -exec cp -v {} artifacts_ko/ \; 2>/dev/null || true
           ls -lh artifacts_ko/
 
       - name: Upload KO artifacts
