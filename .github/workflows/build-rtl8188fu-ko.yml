@@ -3,10 +3,14 @@ name: Build RTL8188FU KO for HI3516EV200
 on:
   workflow_dispatch:
     inputs:
-      vid_pid_hex:
-        description: "USB VID:PID to inject if missing (example: 0bda:018c)"
+      vid_hex:
+        description: "USB VID in hex without 0x (default: 0bda)"
         required: false
-        default: "0bda:018c"
+        default: "0bda"
+      pid_hex:
+        description: "USB PID in hex without 0x (default: 018c)"
+        required: false
+        default: "018c"
 
 jobs:
   build-ko:
@@ -23,37 +27,94 @@ jobs:
           sudo apt-get install -y build-essential libncurses-dev flex bison libssl-dev \
             bc cpio rsync unzip wget curl git python3 file kmod
 
-      - name: Prepare OpenIPC Buildroot config
+      - name: Inspect Makefile targets and initialize board config
         run: |
+          echo "=== Top-level Makefile targets ==="
+          grep -E '^[a-zA-Z0-9_.-]+:' Makefile | head -n 50 || true
           make BOARD=hi3516ev200_ultimate
-          grep -nE "RTL8188FU|MT7601U" .config buildroot/.config 2>/dev/null || true
+          echo "=== Directories created after BOARD init ==="
+          ls -la
+          find . -maxdepth 3 -name ".config" -o -name "Makefile" | sort
 
-      - name: Build kernel and toolchain first
+      - name: Locate Buildroot dir and build kernel + rtl8188fu package
         run: |
-          make BOARD=hi3516ev200_ultimate -j"$(nproc)" linux
+          BR_DIR="."
+          for candidate in buildroot output/build/.. .; do
+            if [ -f "$candidate/Makefile" ] && grep -q "BR2_EXTERNAL" "$candidate/Makefile" 2>/dev/null; then
+              BR_DIR="$candidate"
+              break
+            fi
+          done
+          echo "Using build dir: $BR_DIR"
 
-      - name: Search and patch VID/PID 018c in rtl8188fu sources if needed
-        run: |
-          SRC_DIRS=$(find output/build buildroot/output/build -maxdepth 3 -iname "*rtl8188fu*" -type d 2>/dev/null || true)
-          echo "Found driver dirs: $SRC_DIRS"
+          make BOARD=hi3516ev200_ultimate -j"$(nproc)" || true
+
+          SRC_DIRS=$(find . -maxdepth 5 -iname "*rtl8188*" -type d 2>/dev/null || true)
+          echo "=== Candidate driver dirs ==="
+          echo "$SRC_DIRS"
+
+          PID_VAL="${{ github.event.inputs.pid_hex }}"
+          VID_VAL="${{ github.event.inputs.vid_hex }}"
+          echo "Target VID=0x${VID_VAL}, PID=0x${PID_VAL}"
+
           for d in $SRC_DIRS; do
-            grep -rn "018c" "$d" || true
+            echo "--- Searching ${PID_VAL} in $d ---"
+            grep -rn -i "$PID_VAL" "$d" || echo "Not found in $d"
           done
 
-      - name: Build rtl8188fu package
-        run: |
-          make BOARD=hi3516ev200_ultimate -j"$(nproc)" rtl8188fu-openipc || make BOARD=hi3516ev200_ultimate -j"$(nproc)" rtl8188fu || true
-          find output/target/lib/modules buildroot/output/target/lib/modules -name "*.ko" -print 2>/dev/null || true
+          # If PID is missing in usb_device_id tables, add USB_DEVICE entry right after 0x8179 (RTL8188FU standard PID)
+          for d in $SRC_DIRS; do
+            while IFS= read -r file; do
+              if grep -q "0x8179" "$file" && ! grep -qi "$PID_VAL" "$file"; then
+                echo "Patching $file with USB_DEVICE(0x${VID_VAL}, 0x${PID_VAL})"
+                python3 - "$file" "$VID_VAL" "$PID_VAL" <<'PY'
+import sys, re
+path, vid, pid = sys.argv[1], sys.argv[2].lower(), sys.argv[3].lower()
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    content = f.read()
+lines = content.splitlines(keepends=True)
+out = []
+for line in lines:
+    out.append(line)
+    if "0x8179" in line and "USB_DEVICE" in line:
+        indent = re.match(r"^\s*", line).group(0)
+        out.append(f"{indent}{{USB_DEVICE(0x{vid}, 0x{pid})}}, /* custom patch */\n")
+with open(path, "w", encoding="utf-8") as f:
+    f.writelines(out)
+PY
+              fi
+            done < <(find "$d" -type f \( -name "*.c" -o -name "*.h" \))
+          done
 
-      - name: Collect .ko artifacts
+          # Rebuild package if buildroot dir is found
+          if [ -f "$BR_DIR/.config" ]; then
+            PKG_NAME=$(grep -oE 'BR2_PACKAGE_RTL8188FU[^=]*=y' "$BR_DIR/.config" | head -n 1 | sed 's/=y//; s/^BR2_PACKAGE_//; tr A-Z a-z; tr _ -' || true)
+            echo "Detected package name: ${PKG_NAME:-none}"
+            if [ -n "$PKG_NAME" ]; then
+              make -C "$BR_DIR" -j"$(nproc)" "${PKG_NAME}-rebuild" || make -C "$BR_DIR" -j"$(nproc)" "$PKG_NAME" || true
+            fi
+          fi
+
+      - name: Collect .ko artifacts and inspect vermagic
         run: |
           mkdir -p artifacts_ko
-          find output/target/lib/modules output/build buildroot/output/target/lib/modules buildroot/output/build -name "*.ko" -exec cp -v {} artifacts_ko/ \; 2>/dev/null || true
-          ls -lh artifacts_ko/
+          find . -name "*.ko" -not -path "./artifacts_ko/*" -exec cp -v {} artifacts_ko/ \; || true
+          {
+            echo "=== Collected .ko files ==="
+            ls -lh artifacts_ko/ || true
+            for ko in artifacts_ko/*.ko; do
+              [ -e "$ko" ] || continue
+              echo "--- $ko ---"
+              modinfo "$ko" 2>/dev/null || strings "$ko" | grep -E "vermagic=|0bda|018c|8188" | head -n 30 || true
+            done
+          } > artifacts_ko/modules_info.txt
+          cat artifacts_ko/modules_info.txt
 
-      - name: Upload KO artifacts
+      - name: Upload KO artifacts and report
         uses: actions/upload-artifact@v4
         with:
           name: hi3516ev200-ko-modules
-          path: artifacts_ko/*.ko
+          path: |
+            artifacts_ko/*.ko
+            artifacts_ko/modules_info.txt
           if-no-files-found: warn
